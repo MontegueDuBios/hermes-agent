@@ -3941,6 +3941,62 @@ class TestSchemaInit:
         assert "messages" in tables
         assert "schema_version" in tables
 
+    def test_role_timestamp_index_is_schema_managed_for_fresh_and_legacy_db(
+        self, tmp_path, monkeypatch
+    ):
+        """Open creates, reconciles, and idempotently preserves the MC role index."""
+        hermes_home = tmp_path / "hermes-home"
+        hermes_home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        explicit_db = tmp_path / "role-index.db"
+
+        def assert_index_contract(session_db):
+            assert session_db._conn is not None
+            rows = session_db._conn.execute(
+                "PRAGMA index_xinfo('idx_messages_role_timestamp')"
+            ).fetchall()
+            key_columns = [(row[2], row[3]) for row in rows if row[5]]
+            assert key_columns == [("role", 0), ("timestamp", 1)]
+
+            plan = session_db._conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT id FROM messages "
+                "WHERE role = ? ORDER BY timestamp DESC LIMIT 50",
+                ("assistant",),
+            ).fetchall()
+            assert any(
+                "USING COVERING INDEX idx_messages_role_timestamp" in row[3]
+                for row in plan
+            )
+
+        fresh = SessionDB(db_path=explicit_db)
+        try:
+            assert_index_contract(fresh)
+        finally:
+            fresh.close()
+
+        with sqlite3.connect(explicit_db) as legacy:
+            legacy.execute("DROP INDEX idx_messages_role_timestamp")
+
+        reconciled = SessionDB(db_path=explicit_db)
+        try:
+            assert_index_contract(reconciled)
+        finally:
+            reconciled.close()
+
+        reopened = SessionDB(db_path=explicit_db)
+        try:
+            assert_index_contract(reopened)
+            count = reopened._conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master "
+                "WHERE type = 'index' AND name = 'idx_messages_role_timestamp'"
+            ).fetchone()[0]
+            assert count == 1
+        finally:
+            reopened.close()
+
+        assert not (hermes_home / "state.db").exists()
+
     def test_schema_version(self, db):
         from hermes_state import SCHEMA_VERSION
         cursor = db._conn.execute("SELECT version FROM schema_version")
