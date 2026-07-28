@@ -639,12 +639,25 @@ def _execute_job_now(job: Dict[str, Any]) -> Dict[str, Any]:
         # run_one_job records last_run_at/last_status via mark_job_run (which
         # also clears the fire claim) and returns True iff it processed the job.
         processed = run_one_job(job)
-        refreshed = get_job(job_id) or {}
-        ok = refreshed.get("last_status") == "ok"
+        refreshed = get_job(job_id)
+        if refreshed is None:
+            # Finite-repeat jobs are removed by mark_job_run after their final
+            # attempt. Their immutable execution row is therefore the only
+            # truthful outcome source; absence from jobs.json is not failure.
+            from cron.executions import latest_execution
+
+            execution = latest_execution(job_id) or {}
+            ok = execution.get("status") == "completed"
+            outcome_error = execution.get("error")
+            if not execution and processed:
+                outcome_error = "Execution finished but no durable outcome was found."
+        else:
+            ok = refreshed.get("last_status") == "ok"
+            outcome_error = refreshed.get("last_error")
         return {
             "claimed": True,
             "success": bool(processed and ok),
-            "error": refreshed.get("last_error"),
+            "error": outcome_error,
         }
 
     except Exception as e:

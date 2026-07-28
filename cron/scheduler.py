@@ -3623,10 +3623,17 @@ def run_job(
             and turn_exit_reason.startswith("max_iterations_reached(")
             and bool(final_response_text)
         )
-        if result.get("failed") is True or (result.get("completed") is False and not max_iteration_summary):
+        local_processing_failure = turn_exit_reason.startswith(
+            ("local_processing_error(", "error_near_max_iterations(")
+        )
+        if (
+            result.get("failed") is True
+            or local_processing_failure
+            or (result.get("completed") is False and not max_iteration_summary)
+        ):
             _err_text = (
                 result.get("error")
-                or final_response_text
+                or (turn_exit_reason if local_processing_failure else final_response_text)
                 or "agent reported failure"
             )
             raise RuntimeError(_err_text)

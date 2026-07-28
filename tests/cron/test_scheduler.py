@@ -1727,6 +1727,15 @@ class TestRunJobSessionPersistence:
             ),
             (
                 {
+                    "final_response": "I apologize, but I encountered an error while processing the model response: stale method",
+                    "completed": True,
+                    "failed": False,
+                    "turn_exit_reason": "local_processing_error(AttributeError: stale method)",
+                },
+                "local_processing_error",
+            ),
+            (
+                {
                     "final_response": "partial reply before crash",
                     "failed": True,
                     "completed": False,

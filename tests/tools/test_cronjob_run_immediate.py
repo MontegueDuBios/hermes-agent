@@ -32,6 +32,18 @@ class TestCronjobRunExecutesImmediately:
         m_claim.assert_called_once_with("job-run-1")   # at-most-once claim taken
         m_run.assert_called_once()                       # fired via the shared body
 
+    def test_run_reports_success_after_one_shot_is_removed(self):
+        """A successful repeat=1 run is removed, but its durable execution remains truth."""
+        one_shot = {**_JOB, "repeat": {"times": 1, "completed": 0}}
+        execution = {"status": "completed", "error": None}
+        with patch("tools.cronjob_tools.claim_job_for_fire", return_value=True), \
+             patch("cron.scheduler.run_one_job", return_value=True), \
+             patch("tools.cronjob_tools.get_job", return_value=None), \
+             patch("cron.executions.latest_execution", return_value=execution):
+            result = _execute_job_now(one_shot)
+
+        assert result == {"claimed": True, "success": True, "error": None}
+
     def test_run_reconciles_external_provider_after_claimed_execution(self):
         """A direct run must re-arm Chronos after it advances next_run_at.
 
