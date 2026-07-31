@@ -45,6 +45,128 @@ def test_planned_restart_notification_pending_roundtrip(tmp_path, monkeypatch):
     assert gateway_run._planned_restart_notification_pending() is False
 
 
+def test_prior_gateway_boot_seen_uses_clean_or_durable_boot_marker(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+
+    assert gateway_run._prior_gateway_boot_seen() is False
+
+    (tmp_path / ".clean_shutdown").touch()
+    assert gateway_run._prior_gateway_boot_seen() is True
+
+    (tmp_path / ".clean_shutdown").unlink()
+    gateway_run._mark_gateway_boot_seen()
+    assert gateway_run._prior_gateway_boot_seen() is True
+
+
+# ── supervised recovery notifications ────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_supervised_recovery_notifies_home_once_after_prior_boot(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    runner, adapter = make_restart_runner()
+    runner.config.platforms = {
+        Platform.DISCORD: PlatformConfig(
+            enabled=True,
+            token="***",
+            home_channel=HomeChannel(
+                platform=Platform.DISCORD,
+                chat_id="home-42",
+                name="Aurelius Home",
+            ),
+        )
+    }
+    runner.adapters = {Platform.DISCORD: adapter}
+    adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="home"))
+
+    delivered = await gateway_run.GatewayRunner._send_supervised_recovery_notification(
+        runner,
+        prior_boot_seen=True,
+        chat_restart_pending=False,
+        planned_restart_pending=False,
+        now=1_000.0,
+    )
+
+    assert delivered == {("discord", "home-42", None)}
+    adapter.send.assert_awaited_once_with(
+        "home-42",
+        "♻️ Aurelius is online and back — Gateway recovered and Discord is connected.",
+        metadata={"non_conversational": True},
+    )
+    state = json.loads((tmp_path / ".gateway_recovery_notification.json").read_text())
+    assert state == {"last_sent_at": 1_000.0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat_pending,planned_pending", [(True, False), (False, True)])
+async def test_supervised_recovery_does_not_duplicate_existing_restart_notice(
+    tmp_path, monkeypatch, chat_pending, planned_pending
+):
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    runner, adapter = make_restart_runner()
+    adapter.send = AsyncMock()
+
+    delivered = await gateway_run.GatewayRunner._send_supervised_recovery_notification(
+        runner,
+        prior_boot_seen=True,
+        chat_restart_pending=chat_pending,
+        planned_restart_pending=planned_pending,
+        now=1_000.0,
+    )
+
+    assert delivered == set()
+    adapter.send.assert_not_awaited()
+    assert not (tmp_path / ".gateway_recovery_notification.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_supervised_recovery_rate_limits_restart_loop_noise(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    (tmp_path / ".gateway_recovery_notification.json").write_text(
+        json.dumps({"last_sent_at": 500.0})
+    )
+    runner, adapter = make_restart_runner()
+    adapter.send = AsyncMock()
+
+    delivered = await gateway_run.GatewayRunner._send_supervised_recovery_notification(
+        runner,
+        prior_boot_seen=True,
+        chat_restart_pending=False,
+        planned_restart_pending=False,
+        now=1_000.0,
+    )
+
+    assert delivered == set()
+    assert adapter.send.await_count == 0
+    assert json.loads(
+        (tmp_path / ".gateway_recovery_notification.json").read_text()
+    ) == {"last_sent_at": 500.0}
+
+
+@pytest.mark.asyncio
+async def test_supervised_recovery_skips_first_ever_boot(tmp_path, monkeypatch):
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    runner, adapter = make_restart_runner()
+    adapter.send = AsyncMock()
+
+    delivered = await gateway_run.GatewayRunner._send_supervised_recovery_notification(
+        runner,
+        prior_boot_seen=False,
+        chat_restart_pending=False,
+        planned_restart_pending=False,
+        now=1_000.0,
+    )
+
+    assert delivered == set()
+    adapter.send.assert_not_awaited()
+
+
 # ── _handle_restart_command writes .restart_notify.json ──────────────────
 
 

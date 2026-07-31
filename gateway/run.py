@@ -1625,6 +1625,55 @@ def _clear_planned_restart_notification() -> None:
     _planned_restart_notification_path().unlink(missing_ok=True)
 
 
+_GATEWAY_RECOVERY_MESSAGE = (
+    "♻️ Aurelius is online and back — Gateway recovered and Discord is connected."
+)
+_GATEWAY_RECOVERY_NOTIFICATION_COOLDOWN_SECONDS = 600.0
+
+
+def _gateway_boot_seen_path() -> Path:
+    return _hermes_home / ".gateway_boot_seen"
+
+
+def _gateway_recovery_notification_path() -> Path:
+    return _hermes_home / ".gateway_recovery_notification.json"
+
+
+def _prior_gateway_boot_seen() -> bool:
+    return (
+        _gateway_boot_seen_path().exists()
+        or (_hermes_home / ".clean_shutdown").exists()
+    )
+
+
+def _mark_gateway_boot_seen() -> None:
+    try:
+        _gateway_boot_seen_path().touch(exist_ok=True)
+    except OSError:
+        logger.debug("Failed to persist Gateway boot marker", exc_info=True)
+
+
+def _gateway_recovery_notification_rate_limited(*, now: float | None = None) -> bool:
+    current = time.time() if now is None else float(now)
+    try:
+        payload = json.loads(
+            _gateway_recovery_notification_path().read_text(encoding="utf-8")
+        )
+        last_sent = float(payload["last_sent_at"])
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return False
+    age = current - last_sent
+    return 0.0 <= age < _GATEWAY_RECOVERY_NOTIFICATION_COOLDOWN_SECONDS
+
+
+def _record_gateway_recovery_notification(*, now: float | None = None) -> None:
+    sent_at = time.time() if now is None else float(now)
+    atomic_json_write(
+        _gateway_recovery_notification_path(),
+        {"last_sent_at": sent_at},
+    )
+
+
 # Mark this process as a gateway so cli.py's module-level load_cli_config()
 # knows not to clobber TERMINAL_CWD if lazily imported.
 os.environ["_HERMES_GATEWAY"] = "1"
@@ -8248,6 +8297,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # This prevents unwanted auto-resets after `hermes update`,
         # `hermes gateway restart`, or `/restart`.
         _clean_marker = _hermes_home / ".clean_shutdown"
+        _prior_boot_seen = _prior_gateway_boot_seen()
         if _clean_marker.exists():
             logger.info("Previous gateway exited cleanly — skipping session suspension")
             try:
@@ -8629,6 +8679,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Notify the chat that initiated /restart that the gateway is back.
         chat_restart_notification_pending = _restart_notification_pending()
         planned_restart_notification_pending = _planned_restart_notification_pending()
+        # Persist only after at least one adapter has completed startup; later
+        # launchd replacements can now distinguish a recovery from first-ever boot.
+        if connected_count > 0:
+            _mark_gateway_boot_seen()
         # Capture, before _send_restart_notification() unlinks the marker,
         # whether this process booted from a chat-originated /restart. Used as
         # a one-shot signal by the /restart redelivery guard so a missing
@@ -8650,6 +8704,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
             finally:
                 _clear_planned_restart_notification()
+
+        await self._send_supervised_recovery_notification(
+            prior_boot_seen=_prior_boot_seen,
+            chat_restart_pending=chat_restart_notification_pending,
+            planned_restart_pending=planned_restart_notification_pending,
+        )
 
         # Automatically continue fresh sessions that were interrupted by the
         # previous gateway restart/shutdown.  The resume_pending flag is cleared
@@ -17535,6 +17595,39 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         finally:
             notify_path.unlink(missing_ok=True)
 
+    async def _send_supervised_recovery_notification(
+        self,
+        *,
+        prior_boot_seen: bool,
+        chat_restart_pending: bool,
+        planned_restart_pending: bool,
+        now: float | None = None,
+    ) -> set[tuple[str, str, Optional[str]]]:
+        """Notify Home once after a non-chat replacement Gateway becomes ready."""
+        if (
+            not prior_boot_seen
+            or chat_restart_pending
+            or planned_restart_pending
+        ):
+            return set()
+        if _gateway_recovery_notification_rate_limited(now=now):
+            logger.warning(
+                "Suppressed duplicate supervised-recovery notification inside %.0fs cooldown",
+                _GATEWAY_RECOVERY_NOTIFICATION_COOLDOWN_SECONDS,
+            )
+            return set()
+
+        delivered = await self._send_home_channel_startup_notifications()
+        if delivered:
+            try:
+                _record_gateway_recovery_notification(now=now)
+            except OSError:
+                logger.warning(
+                    "Recovery notification delivered but dedup state write failed",
+                    exc_info=True,
+                )
+        return delivered
+
     async def _send_home_channel_startup_notifications(
         self,
         *,
@@ -17548,9 +17641,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         """
         delivered: set[tuple[str, str, Optional[str]]] = set()
         skipped = skip_targets or set()
-        message = "♻️ Gateway online — Hermes is back and ready."
 
         for platform, platform_cfg in self.config.platforms.items():
+            message = (
+                _GATEWAY_RECOVERY_MESSAGE
+                if platform == Platform.DISCORD
+                else "♻️ Gateway online — Hermes is back and ready."
+            )
             home = platform_cfg.home_channel
             if not home or not home.chat_id:
                 continue
