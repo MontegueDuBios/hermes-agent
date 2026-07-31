@@ -109,6 +109,7 @@ def adapter(monkeypatch):
         "DISCORD_REQUIRE_MENTION",
         "DISCORD_THREAD_REQUIRE_MENTION",
         "DISCORD_FREE_RESPONSE_CHANNELS",
+        "DISCORD_TASK_THREAD_CHANNELS",
         "DISCORD_AUTO_THREAD",
         "DISCORD_NO_THREAD_CHANNELS",
         "DISCORD_ALLOWED_CHANNELS",
@@ -315,6 +316,119 @@ def test_discord_free_response_channels_int_list(adapter, monkeypatch):
     adapter.config.extra["free_response_channels"] = [1491973769726791812, 99999]
 
     assert adapter._discord_free_response_channels() == {"1491973769726791812", "99999"}
+
+
+def test_discord_task_thread_channels_accept_scalar_and_list(adapter, monkeypatch):
+    monkeypatch.delenv("DISCORD_TASK_THREAD_CHANNELS", raising=False)
+    adapter.config.extra["task_thread_channels"] = 1491973769726791812
+    assert adapter._discord_task_thread_channels() == {"1491973769726791812"}
+
+    adapter.config.extra["task_thread_channels"] = [1491973769726791812, "#ops"]
+    assert adapter._discord_task_thread_channels() == {"1491973769726791812", "#ops"}
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("thread: explain this", True),
+        ("Implement this now", True),
+        ("Please fix the Discord routing bug", True),
+        ("Can you build a status dashboard?", True),
+        ("I need you to investigate the failed backup", True),
+        ("Okay implement this and I am authorizing this effective immediately.", True),
+        ("Run the regression tests", True),
+        ("Task: migrate the gateway", True),
+        ("Issue — repair the broken route", True),
+        ("Immediate action for you: Get an issue up in Linear", True),
+        ("Okay lets start from the recommended clearance order", True),
+        ('"Keep this sentence." change it to "Keep this sentence for now."', True),
+        ("Before continuing, I would like to go ahead and create an issue", True),
+        ("Before going forward, I would like to make the Kanban board real time.", True),
+        ("Go ahead and create the issue", True),
+        ("Your task is to verify the backup", True),
+        ("Do not remove my sentence", True),
+        ("Please note this policy", True),
+        ("home: implement this", False),
+        ("What do you think?", False),
+        ("Before routine work, I want your opinion on threads.", False),
+        ("I would like your opinion on this.", False),
+        ("Just for your information, I switched models.", False),
+        ("Status", False),
+        ("Give me a status update", False),
+        ("Update me on AUR-131", False),
+        ("Can you update me on AUR-131?", False),
+        ("Can you explain how threads work?", False),
+        ("Report: the build failed", False),
+        ("Call me", False),
+    ],
+)
+def test_discord_task_directive_classifier(adapter, content, expected):
+    assert adapter._looks_like_task_directive(content) is expected
+
+
+@pytest.mark.asyncio
+async def test_task_directive_in_free_response_channel_creates_isolated_thread(
+    adapter, monkeypatch,
+):
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("DISCORD_FREE_RESPONSE_CHANNELS", "321")
+    monkeypatch.setenv("DISCORD_TASK_THREAD_CHANNELS", "321")
+    monkeypatch.setenv("DISCORD_AUTO_THREAD", "true")
+
+    parent = FakeTextChannel(channel_id=321, name="home")
+    thread = FakeThread(channel_id=1001, name="[Task] Implement routing", parent=parent)
+    message = make_message(channel=parent, content="Implement selective task routing")
+    message.create_thread = AsyncMock(return_value=thread)
+
+    await adapter._handle_message(message)
+
+    message.create_thread.assert_awaited_once()
+    call = message.create_thread.await_args
+    assert call is not None
+    assert call.kwargs["name"].startswith("[Task] ")
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.chat_type == "thread"
+    assert event.source.chat_id == "1001"
+    assert event.source.thread_id == "1001"
+    assert event.source.parent_chat_id == "321"
+    assert event.source.auto_thread_created is False
+
+
+@pytest.mark.asyncio
+async def test_conversation_in_task_thread_channel_stays_inline(adapter, monkeypatch):
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("DISCORD_FREE_RESPONSE_CHANNELS", "321")
+    monkeypatch.setenv("DISCORD_TASK_THREAD_CHANNELS", "321")
+    monkeypatch.setenv("DISCORD_AUTO_THREAD", "true")
+
+    parent = FakeTextChannel(channel_id=321, name="home")
+    message = make_message(channel=parent, content="What do you think?")
+    message.create_thread = AsyncMock()
+
+    await adapter._handle_message(message)
+
+    message.create_thread.assert_not_awaited()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.chat_type == "group"
+    assert event.source.chat_id == "321"
+
+
+@pytest.mark.asyncio
+async def test_home_override_keeps_actionable_message_inline(adapter, monkeypatch):
+    monkeypatch.setenv("DISCORD_FREE_RESPONSE_CHANNELS", "321")
+    monkeypatch.setenv("DISCORD_TASK_THREAD_CHANNELS", "321")
+    monkeypatch.setenv("DISCORD_AUTO_THREAD", "true")
+
+    parent = FakeTextChannel(channel_id=321, name="home")
+    message = make_message(channel=parent, content="home: implement this inline")
+    message.create_thread = AsyncMock()
+
+    await adapter._handle_message(message)
+
+    message.create_thread.assert_not_awaited()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.chat_id == "321"
 
 
 @pytest.mark.asyncio

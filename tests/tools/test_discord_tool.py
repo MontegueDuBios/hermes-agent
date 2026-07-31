@@ -494,8 +494,9 @@ class TestCreateThread:
             body={"name": "New Thread", "auto_archive_duration": 1440, "type": 11},
         )
 
+    @patch("gateway.discord_thread_routing.register_thread_redirect")
     @patch("tools.discord_tool._discord_request")
-    def test_create_thread_from_message(self, mock_req, monkeypatch):
+    def test_create_thread_from_message(self, mock_req, mock_register, monkeypatch):
         monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
         mock_req.return_value = {"id": "801", "name": "Discussion"}
         result = json.loads(discord_core(
@@ -506,6 +507,48 @@ class TestCreateThread:
             "POST", "/channels/11/messages/1001/threads", "test-token",
             body={"name": "Discussion", "auto_archive_duration": 1440},
         )
+        mock_register.assert_called_once_with("11", "1001", "801")
+
+    @patch("gateway.discord_thread_routing.register_thread_redirect")
+    @patch("tools.discord_tool._discord_request")
+    def test_duplicate_message_thread_is_verified_and_registered(
+        self, mock_req, mock_register, monkeypatch,
+    ):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        mock_req.side_effect = [
+            DiscordAPIError(400, '{"code": 160004, "message": "A thread has already been created for this message"}'),
+            {"id": "1001", "name": "Discussion", "parent_id": "11", "type": 11},
+        ]
+
+        result = json.loads(discord_core(
+            action="create_thread", channel_id="11", name="Discussion", message_id="1001",
+        ))
+
+        assert result == {"success": True, "thread_id": "1001", "name": "Discussion"}
+        assert mock_req.call_count == 2
+        mock_req.assert_any_call(
+            "GET", "/channels/1001", "test-token",
+        )
+        mock_register.assert_called_once_with("11", "1001", "1001")
+
+    @patch("gateway.discord_thread_routing.register_thread_redirect")
+    @patch("tools.discord_tool._discord_request")
+    def test_duplicate_message_thread_mismatch_fails_closed(
+        self, mock_req, mock_register, monkeypatch,
+    ):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        mock_req.side_effect = [
+            DiscordAPIError(400, '{"code": 160004, "message": "A thread has already been created for this message"}'),
+            {"id": "1001", "name": "Discussion", "parent_id": "other", "type": 11},
+        ]
+
+        result = json.loads(discord_core(
+            action="create_thread", channel_id="11", name="Discussion", message_id="1001",
+        ))
+
+        assert "error" in result
+        assert "160004" in result["error"] or "already been created" in result["error"]
+        mock_register.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

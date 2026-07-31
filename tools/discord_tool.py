@@ -590,7 +590,7 @@ def _create_thread(
     auto_archive_duration: int = 1440,
     **_kwargs: Any,
 ) -> str:
-    """Create a thread in a channel."""
+    """Create a thread in a channel and route the anchored turn into it."""
     if message_id:
         # Create thread from an existing message
         path = f"/channels/{channel_id}/messages/{message_id}/threads"
@@ -606,7 +606,34 @@ def _create_thread(
             "auto_archive_duration": auto_archive_duration,
             "type": 11,  # PUBLIC_THREAD
         }
-    thread = _discord_request("POST", path, token, body=body)
+
+    try:
+        thread = _discord_request("POST", path, token, body=body)
+    except DiscordAPIError as exc:
+        # Discord returns 160004 when a retry targets a message whose thread
+        # already exists. Verify the exact thread instead of either failing the
+        # active turn or blindly claiming success.
+        try:
+            error_code = int(json.loads(exc.body).get("code"))
+        except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
+            error_code = None
+        if not message_id or error_code != 160004:
+            raise
+        existing = _discord_request("GET", f"/channels/{message_id}", token)
+        if not (
+            isinstance(existing, dict)
+            and str(existing.get("id")) == str(message_id)
+            and str(existing.get("parent_id")) == str(channel_id)
+            and existing.get("type") in {10, 11}
+        ):
+            raise exc
+        thread = existing
+
+    if message_id:
+        from gateway.discord_thread_routing import register_thread_redirect
+
+        register_thread_redirect(channel_id, message_id, thread["id"])
+
     return json.dumps({
         "success": True,
         "thread_id": thread["id"],

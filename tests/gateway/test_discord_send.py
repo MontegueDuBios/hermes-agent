@@ -720,3 +720,116 @@ async def test_forum_send_video_fails_loud_when_starter_has_no_attachments(tmp_p
     assert result.success is False
     assert "no files" in (result.error or "").lower()
     forum_channel.create_thread.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_message_anchored_redirect_routes_send_to_created_thread():
+    from gateway.discord_thread_routing import (
+        clear_thread_redirects,
+        get_thread_redirect,
+        register_thread_redirect,
+    )
+
+    clear_thread_redirects()
+    parent = SimpleNamespace(id=555, send=AsyncMock())
+    thread = SimpleNamespace(id=801, send=AsyncMock())
+
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
+    adapter._reply_to_mode = "off"
+    adapter._client = SimpleNamespace(
+        get_channel=lambda channel_id: thread if channel_id == 801 else parent,
+        fetch_channel=AsyncMock(),
+    )
+    register_thread_redirect("555", "1001", "801")
+
+    result = await adapter.send(
+        "555",
+        "Work started",
+        reply_to="1001",
+        metadata={"reply_to_message_id": "1001", "notify": True},
+    )
+
+    assert result.success is True
+    thread.send.assert_awaited_once()
+    parent.send.assert_not_awaited()
+    assert get_thread_redirect("555", "1001") is None
+
+
+@pytest.mark.asyncio
+async def test_message_anchored_redirect_survives_preview_until_final_edit():
+    from gateway.discord_thread_routing import (
+        clear_thread_redirects,
+        get_thread_redirect,
+        register_thread_redirect,
+    )
+
+    clear_thread_redirects()
+    message = SimpleNamespace(edit=AsyncMock())
+    parent = SimpleNamespace(id=555, send=AsyncMock(), fetch_message=AsyncMock())
+    thread = SimpleNamespace(
+        id=801,
+        send=AsyncMock(return_value=SimpleNamespace(id=9001)),
+        fetch_message=AsyncMock(return_value=message),
+    )
+
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
+    adapter._reply_to_mode = "off"
+    adapter._client = SimpleNamespace(
+        get_channel=lambda channel_id: thread if channel_id == 801 else parent,
+        fetch_channel=AsyncMock(),
+    )
+    register_thread_redirect("555", "1001", "801")
+    metadata = {"reply_to_message_id": "1001"}
+
+    preview = await adapter.send("555", "Working…", metadata=metadata)
+    assert preview.success is True
+    assert get_thread_redirect("555", "1001") == "801"
+
+    final = await adapter.edit_message(
+        "555",
+        "9001",
+        "Done",
+        finalize=True,
+        metadata=metadata,
+    )
+
+    assert final.success is True
+    thread.fetch_message.assert_awaited_once_with(9001)
+    parent.fetch_message.assert_not_awaited()
+    assert get_thread_redirect("555", "1001") is None
+
+
+@pytest.mark.asyncio
+async def test_explicit_thread_metadata_wins_over_message_redirect():
+    from gateway.discord_thread_routing import (
+        clear_thread_redirects,
+        get_thread_redirect,
+        register_thread_redirect,
+    )
+
+    clear_thread_redirects()
+    redirected = SimpleNamespace(id=801, send=AsyncMock())
+    explicit = SimpleNamespace(id=999, send=AsyncMock())
+
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
+    adapter._reply_to_mode = "off"
+    adapter._client = SimpleNamespace(
+        get_channel=lambda channel_id: explicit if channel_id == 999 else redirected,
+        fetch_channel=AsyncMock(),
+    )
+    register_thread_redirect("555", "1001", "801")
+
+    result = await adapter.send(
+        "555",
+        "Existing thread reply",
+        metadata={
+            "thread_id": "999",
+            "reply_to_message_id": "1001",
+            "notify": True,
+        },
+    )
+
+    assert result.success is True
+    explicit.send.assert_awaited_once()
+    redirected.send.assert_not_awaited()
+    assert get_thread_redirect("555", "1001") == "801"

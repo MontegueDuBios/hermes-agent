@@ -2855,6 +2855,42 @@ class DiscordAdapter(BasePlatformAdapter):
             elif outcome == ProcessingOutcome.FAILURE:
                 await self._add_reaction(message, "❌")
 
+    @staticmethod
+    def _discord_reply_target(
+        chat_id: str,
+        reply_to: Optional[str],
+        metadata: Optional[Dict[str, Any]],
+    ) -> tuple[Optional[str], Optional[tuple[str, str]]]:
+        """Resolve explicit or tool-created thread routing for one response."""
+        if metadata and metadata.get("thread_id"):
+            return str(metadata["thread_id"]), None
+
+        anchor = (metadata or {}).get("reply_to_message_id") or reply_to
+        if not anchor:
+            return None, None
+
+        from gateway.discord_thread_routing import get_thread_redirect
+
+        parent_id = str(chat_id)
+        message_id = str(anchor)
+        thread_id = get_thread_redirect(parent_id, message_id)
+        key = (parent_id, message_id) if thread_id else None
+        return thread_id, key
+
+    @staticmethod
+    def _consume_discord_reply_target(
+        redirect_key: Optional[tuple[str, str]],
+        thread_id: Optional[str],
+    ) -> None:
+        if not redirect_key or not thread_id:
+            return
+        from gateway.discord_thread_routing import consume_thread_redirect
+
+        consume_thread_redirect(
+            *redirect_key,
+            expected_thread_id=thread_id,
+        )
+
     async def send(
         self,
         chat_id: str,
@@ -2874,10 +2910,11 @@ class DiscordAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="Not connected")
 
         try:
-            # Determine target channel: thread_id in metadata takes precedence.
-            thread_id = None
-            if metadata and metadata.get("thread_id"):
-                thread_id = metadata["thread_id"]
+            # Explicit thread metadata wins; otherwise an anchored create_thread
+            # tool call may have registered this active turn's reply target.
+            thread_id, redirect_key = self._discord_reply_target(
+                chat_id, reply_to, metadata,
+            )
             nonconversational = _metadata_marks_nonconversational(metadata)
             final_delivery = bool(metadata and metadata.get("notify"))
 
@@ -2906,6 +2943,8 @@ class DiscordAdapter(BasePlatformAdapter):
                     content=content,
                     final=final_delivery,
                 )
+                if result.success and final_delivery:
+                    self._consume_discord_reply_target(redirect_key, thread_id)
                 return result
 
             # Format and split message if needed
@@ -2982,6 +3021,8 @@ class DiscordAdapter(BasePlatformAdapter):
                 content=content,
                 final=final_delivery,
             )
+            if final_delivery:
+                self._consume_discord_reply_target(redirect_key, thread_id)
             return result
 
         except Exception as e:  # pragma: no cover - defensive logging
@@ -3161,13 +3202,17 @@ class DiscordAdapter(BasePlatformAdapter):
         if not self._client:
             return SendResult(success=False, error="Not connected")
         try:
-            channel = self._client.get_channel(int(chat_id))
+            thread_id, redirect_key = self._discord_reply_target(
+                chat_id, None, metadata,
+            )
+            target_id = thread_id or chat_id
+            channel = self._client.get_channel(int(target_id))
             if not channel:
-                channel = await self._client.fetch_channel(int(chat_id))
+                channel = await self._client.fetch_channel(int(target_id))
             msg = await channel.fetch_message(int(message_id))
             formatted = self.format_message(content)
 
-            _preview_key = (str(chat_id), str(message_id))
+            _preview_key = (str(target_id), str(message_id))
             _saturated_preview = False
             if finalize:
                 # Any saturation state for this message is finished with —
@@ -3178,9 +3223,12 @@ class DiscordAdapter(BasePlatformAdapter):
             # streaming edits truncate a one-message preview in place.
             if len(formatted) > self.MAX_MESSAGE_LENGTH:
                 if finalize:
-                    return await self._edit_overflow_split(
+                    result = await self._edit_overflow_split(
                         channel, msg, message_id, content,
                     )
+                    if result.success:
+                        self._consume_discord_reply_target(redirect_key, thread_id)
+                    return result
                 formatted = self.truncate_message(
                     formatted, self.MAX_MESSAGE_LENGTH,
                 )[0]
@@ -3209,9 +3257,12 @@ class DiscordAdapter(BasePlatformAdapter):
                 # as "error code: 50035 ... Must be 2000 or fewer in length".
                 if self._is_length_overflow_error(edit_err):
                     if finalize:
-                        return await self._edit_overflow_split(
+                        result = await self._edit_overflow_split(
                             channel, msg, message_id, content,
                         )
+                        if result.success:
+                            self._consume_discord_reply_target(redirect_key, thread_id)
+                        return result
                     # Mid-stream: truncate and retry in place (no split).
                     truncated = self.truncate_message(
                         formatted, self.MAX_MESSAGE_LENGTH,
@@ -3232,6 +3283,7 @@ class DiscordAdapter(BasePlatformAdapter):
                     content=content,
                     final=True,
                 )
+                self._consume_discord_reply_target(redirect_key, thread_id)
             return result
         except Exception as e:  # pragma: no cover - defensive logging
             logger.error("[%s] Failed to edit Discord message %s: %s", self.name, message_id, e, exc_info=True)
@@ -5834,6 +5886,88 @@ class DiscordAdapter(BasePlatformAdapter):
             return {part.strip() for part in s.split(",") if part.strip()}
         return set()
 
+    def _discord_task_thread_channels(self) -> set:
+        """Return channels where actionable messages get isolated task threads."""
+        raw = self.config.extra.get("task_thread_channels")
+        if raw is None:
+            raw = os.getenv("DISCORD_TASK_THREAD_CHANNELS", "")
+        if isinstance(raw, list):
+            return {str(part).strip() for part in raw if str(part).strip()}
+        value = str(raw).strip() if raw is not None else ""
+        return {part.strip() for part in value.split(",") if part.strip()} if value else set()
+
+    @staticmethod
+    def _looks_like_task_directive(content: str) -> bool:
+        """Conservatively classify an inbound Home message as owned work.
+
+        Explicit ``thread:`` / ``home:`` prefixes are authoritative. The
+        lexical fallback deliberately recognizes action requests while leaving
+        questions, reports, status, and calls in the parent channel. It is not
+        an LLM classifier and therefore cannot change model/provider policy.
+        """
+        text = re.sub(r"\s+", " ", str(content or "")).strip().lower()
+        text = re.sub(r"^(?:<@[!&]?\d+>\s*)+", "", text)
+        if text.startswith("home:"):
+            return False
+        if text.startswith("thread:"):
+            return True
+        if not text or text.startswith("/"):
+            return False
+
+        # Founder-designated conversation lanes.
+        if re.match(r"^(?:status|report|update)\s*(?::|\?|$)", text):
+            return False
+        if re.match(r"^(?:give|send|show|tell)\s+me\b.*\b(?:status|report|update)\b", text):
+            return False
+        if re.match(
+            r"^(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?update\s+me\b",
+            text,
+        ):
+            return False
+        if re.match(r"^(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:check|give|show|send)\b.*\bstatus\b", text):
+            return False
+        if re.match(r"^(?:please\s+)?(?:check|run)\s+(?:the\s+)?status\b", text):
+            return False
+        if re.match(r"^(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:explain|tell|clarify)\b", text):
+            return False
+        if re.match(r"^(?:call\b|(?:can|could|would|will)\s+you\s+call\b)", text):
+            return False
+
+        text = re.sub(r"^(?:okay|ok|alright|yes|then|now)\b[\s,.:;!—-]*", "", text)
+        verbs = (
+            r"add|analy[sz]e|archive|audit|build|change|check|close|commit|complete|"
+            r"configure|continue|create|debug|delete|deploy|disable|document|draft|"
+            r"enable|execute|find|fix|get|implement|install|investigate|log|look\s+into|"
+            r"make|merge|migrate|modify|monitor|move|note|open|pin|prepare|proceed|"
+            r"produce|push|reconcile|recover|refactor|remember|remove|repair|research|"
+            r"resolve|restore|resume|review|run|save|schedule|set\s+up|ship|start|"
+            r"summari[sz]e|test|troubleshoot|turn|unpin|update|verify|write"
+        )
+        if re.match(
+            r"^(?:task|issue|directive|(?:immediate\s+)?action(?:\s+for\s+you)?)\s*(?::|—|-)",
+            text,
+        ):
+            return True
+        request_prefixes = (
+            rf"(?:please\s+)?(?:{verbs})\b",
+            rf"(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:{verbs})\b",
+            rf"i\s+(?:want|need|would\s+like)\s+(?:you\s+)?to\s+(?:{verbs})\b",
+            rf"let(?:['’]?s)\s+(?:{verbs})\b",
+            rf"go\s+ahead\s+and\s+(?:{verbs})\b",
+            rf"(?:your|the)\s+(?:task|assignment)\s+is\s+(?:to\s+)?(?:{verbs})\b",
+            rf"(?:do\s+not|don't|never)\s+(?:{verbs})\b",
+        )
+        if any(re.match(rf"^(?:{pattern})", text) for pattern in request_prefixes):
+            return True
+        framed_request = (
+            rf"\bi\s+(?:want|need|would\s+like)\s+(?:you\s+)?to\s+"
+            rf"(?:(?:go\s+ahead\s+and|just)\s+)?(?:{verbs})\b"
+        )
+        if re.search(framed_request, text[:240]):
+            return True
+        sentence_request = rf"(?:[.!?;:][\"”]?\s+|[\"”]\s+)(?:please\s+)?(?:{verbs})\b"
+        return re.search(sentence_request, text[:240]) is not None
+
     def _raw_mentioned_user_ids(self, message: Any) -> set:
         """Extract Discord user-mention IDs directly from raw message content.
 
@@ -6330,7 +6464,12 @@ class DiscordAdapter(BasePlatformAdapter):
             thread_name = thread_name[:77] + "..."
         return thread_name
 
-    async def _auto_create_thread(self, message: 'DiscordMessage') -> Optional[Any]:
+    async def _auto_create_thread(
+        self,
+        message: 'DiscordMessage',
+        *,
+        task_thread: bool = False,
+    ) -> Optional[Any]:
         """Create a thread from a user message for auto-threading.
 
         Returns the created thread object, or ``None`` on failure. Both the
@@ -6339,9 +6478,24 @@ class DiscordAdapter(BasePlatformAdapter):
         (e.g. ``Cannot connect to host discord.com:443``) don't immediately
         burn through to the caller's failure path (#20243).
         """
-        thread_name = self._derive_auto_thread_name(message.content or "")
-        display_name = getattr(getattr(message, "author", None), "display_name", None) or "unknown user"
-        reason = f"Auto-threaded from mention by {display_name}"
+        raw_thread_name = self._derive_auto_thread_name(message.content or "")
+        if task_thread:
+            raw_thread_name = re.sub(
+                r"^thread:\s*", "", raw_thread_name, flags=re.IGNORECASE,
+            )
+            thread_name = f"[Task] {raw_thread_name or 'Hermes'}"
+            if len(thread_name) > 80:
+                thread_name = thread_name[:77] + "..."
+        else:
+            thread_name = raw_thread_name
+        display_name = getattr(
+            getattr(message, "author", None), "display_name", None,
+        ) or "unknown user"
+        reason = (
+            f"Task-threaded by {display_name}"
+            if task_thread
+            else f"Auto-threaded from mention by {display_name}"
+        )
 
         last_direct_error: Exception | None = None
         last_fallback_error: Exception | None = None
@@ -6351,6 +6505,7 @@ class DiscordAdapter(BasePlatformAdapter):
                 thread = await message.create_thread(name=thread_name, auto_archive_duration=1440)
                 try:
                     setattr(thread, "_hermes_auto_thread_initial_name", thread_name)
+                    setattr(thread, "_hermes_task_thread", task_thread)
                 except Exception:
                     pass
                 return thread
@@ -6367,6 +6522,7 @@ class DiscordAdapter(BasePlatformAdapter):
                     )
                     try:
                         setattr(thread, "_hermes_auto_thread_initial_name", thread_name)
+                        setattr(thread, "_hermes_task_thread", task_thread)
                     except Exception:
                         pass
                     return thread
@@ -7221,6 +7377,10 @@ class DiscordAdapter(BasePlatformAdapter):
                 normalized_content = normalized_content.replace(f"<@{self._client.user.id}>", "").strip()
                 normalized_content = normalized_content.replace(f"<@!{self._client.user.id}>", "").strip()
             message.content = normalized_content
+        task_thread_message = False
+        channel_keys: set[str] = set()
+        is_free_channel = False
+        is_voice_linked_channel = False
         if not isinstance(message.channel, discord.DMChannel):
             channel_ids = {str(message.channel.id)}
             if parent_channel_id:
@@ -7243,6 +7403,11 @@ class DiscordAdapter(BasePlatformAdapter):
                 return False
 
             free_channels = self._discord_free_response_channels()
+            task_thread_channels = self._discord_task_thread_channels()
+            task_thread_message = (
+                ("*" in task_thread_channels or bool(channel_keys & task_thread_channels))
+                and self._looks_like_task_directive(normalized_content)
+            )
 
             require_mention = self._discord_require_mention()
             # Voice-linked text channels act as free-response while voice is active.
@@ -7270,19 +7435,29 @@ class DiscordAdapter(BasePlatformAdapter):
             if require_mention and not is_free_channel and not in_bot_thread:
                 if not self._self_is_explicitly_mentioned(message) and not mention_prefix:
                     return False
-        # Auto-thread: when enabled, automatically create a thread for every
-        # @mention in a text channel so each conversation is isolated (like Slack).
-        # Messages already inside threads or DMs are unaffected.
-        # no_thread_channels: channels where bot responds directly without thread.
+        # Auto-thread: isolate native @mention conversations and, in configured
+        # task-thread channels, actionable directives. Messages already inside
+        # threads or DMs are unaffected. no_thread_channels remains an explicit
+        # parent-channel override.
         auto_threaded_channel = None
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
             no_thread_channels_raw = os.getenv("DISCORD_NO_THREAD_CHANNELS", "")
             no_thread_channels = {ch.strip() for ch in no_thread_channels_raw.split(",") if ch.strip()}
-            skip_thread = bool(channel_keys & no_thread_channels) or is_free_channel
+            skip_thread = bool(channel_keys & no_thread_channels) or (
+                is_free_channel and not task_thread_message
+            )
             auto_thread = os.getenv("DISCORD_AUTO_THREAD", "true").lower() in {"true", "1", "yes"}
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
-            if auto_thread and not skip_thread and not is_voice_linked_channel and not is_reply_message:
-                thread = await self._auto_create_thread(message)
+            if (
+                auto_thread
+                and not skip_thread
+                and (task_thread_message or not is_voice_linked_channel)
+                and (task_thread_message or not is_reply_message)
+            ):
+                if task_thread_message:
+                    thread = await self._auto_create_thread(message, task_thread=True)
+                else:
+                    thread = await self._auto_create_thread(message)
                 if thread:
                     parent_channel_id = str(message.channel.id)
                     is_thread = True
@@ -7393,11 +7568,17 @@ class DiscordAdapter(BasePlatformAdapter):
             parent_chat_id=parent_channel_id,
             message_id=str(message.id),
             role_authorized=role_authorized,
-            auto_thread_created=auto_threaded_channel is not None,
+            auto_thread_created=(
+                auto_threaded_channel is not None
+                and not bool(getattr(auto_threaded_channel, "_hermes_task_thread", False))
+            ),
             auto_thread_initial_name=(
                 getattr(auto_threaded_channel, "_hermes_auto_thread_initial_name", None)
                 or self._derive_auto_thread_name(message.content or "")
-            ) if auto_threaded_channel is not None else None,
+            ) if (
+                auto_threaded_channel is not None
+                and not bool(getattr(auto_threaded_channel, "_hermes_task_thread", False))
+            ) else None,
         )
 
         # Build media URLs -- download image attachments to local cache so the
