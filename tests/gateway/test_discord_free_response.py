@@ -333,6 +333,11 @@ def test_discord_task_thread_channels_accept_scalar_and_list(adapter, monkeypatc
         ("thread: explain this", True),
         ("Implement this now", True),
         ("Please fix the Discord routing bug", True),
+        (
+            "Please resume what you were working on and after the gateway restart, "
+            "you didnt come online as well.",
+            True,
+        ),
         ("Can you build a status dashboard?", True),
         ("I need you to investigate the failed backup", True),
         ("Okay implement this and I am authorizing this effective immediately.", True),

@@ -1259,6 +1259,27 @@ class TestLoadGatewayConfig:
 
         assert config.streaming.transport == "auto"
 
+    def test_bridges_discord_task_thread_channels_from_config_yaml(self, tmp_path, monkeypatch):
+        """discord.task_thread_channels must reach the Discord adapter config."""
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        config_path = hermes_home / "config.yaml"
+        config_path.write_text(
+            "discord:\n"
+            "  task_thread_channels: 1514718487803859035\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.delenv("DISCORD_TASK_THREAD_CHANNELS", raising=False)
+
+        config = load_gateway_config()
+
+        assert (
+            config.platforms[Platform.DISCORD].extra["task_thread_channels"]
+            == 1514718487803859035
+        )
+
     def test_bridges_discord_thread_require_mention_from_config_yaml(self, tmp_path, monkeypatch):
         """discord.thread_require_mention in config.yaml should reach the runtime env var."""
         hermes_home = tmp_path / ".hermes"
